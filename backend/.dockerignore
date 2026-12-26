@@ -1,0 +1,10 @@
+.env
+.env.*
+**/config.yaml
+**/*.pem
+**/*.key
+**/*.log
+**/*.exe
+runtime/
+temp/
+main

@@ -16,3 +16,16 @@ desktop.ini
 id_rsa*
 *.p12
 *.pfx
+
+!.env.example
+*.key
+*.cer
+*.jks
+*.keystore
+*.apk
+*.exe
+*.log
+config.yaml
+node_modules/
+dist/
+output/

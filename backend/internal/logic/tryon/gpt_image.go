@@ -7,15 +7,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"os"
 	"strings"
-	"time"
 )
 
-// OpenAIImages OpenAI Images API 兼容适配器。
-// 覆盖 GPT-Image-1、豆包（火山方舟）、通义万相、智谱 CogView、硅基流动等
-// 所有走 POST {baseURL}/images/generations 协议的服务商。
+// OpenAI 官方多图编辑接口及兼容网关。
 type OpenAIImages struct {
 	apiKey  string
 	baseURL string
@@ -31,39 +30,19 @@ func NewOpenAIImages(cfg *ModelConfig) *OpenAIImages {
 		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
 		model:   cfg.Model,
 		name:    cfg.Name,
-		client:  &http.Client{Timeout: 180 * time.Second},
+		client:  newModelHTTPClient(cfg.ClientProvided),
 	}
 }
 
 func (o *OpenAIImages) Name() string { return o.name }
 
-// gptImageRequest 图片生成请求体。
-// 同时兼容两种协议：
-//   - prompt + image[]（火山方舟 / 多数 OpenAI 兼容中转站的多图生图格式，换装必须用这个）
-//   - input 数组（OpenAI 官方 gpt-image 格式，作为兜底）
 type gptImageRequest struct {
-	Model   string          `json:"model"`
-	Prompt  string          `json:"prompt,omitempty"`
-	Image   []string        `json:"image,omitempty"`
-	Input   []gptImageInput `json:"input,omitempty"`
-	Size    string          `json:"size,omitempty"`
-	Quality string          `json:"quality,omitempty"`
-	N       int             `json:"n,omitempty"`
-}
-
-type gptImageInput struct {
-	Role    string            `json:"role"`
-	Content []gptImageContent `json:"content"`
-}
-
-type gptImageContent struct {
-	Type     string    `json:"type"`
-	Text     string    `json:"text,omitempty"`
-	ImageURL *imageURL `json:"image_url,omitempty"`
-}
-
-type imageURL struct {
-	URL string `json:"url"`
+	Model   string   `json:"model"`
+	Prompt  string   `json:"prompt,omitempty"`
+	Image   []string `json:"image,omitempty"`
+	Size    string   `json:"size,omitempty"`
+	Quality string   `json:"quality,omitempty"`
+	N       int      `json:"n,omitempty"`
 }
 
 // gptImageResponse OpenAI Images API 响应
@@ -83,47 +62,76 @@ type gptAPIError struct {
 	Code    string `json:"code"`
 }
 
+// 官方图片编辑接口通过多个 image[] 文件接收参考图，不需要额外请求视觉模型。
+func (o *OpenAIImages) editRequest(ctx context.Context, person, garment, prompt, size string) (*http.Request, error) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for key, value := range map[string]string{"model": o.model, "prompt": prompt, "size": normalizeOpenAISize(size), "quality": "high"} {
+		if err := writer.WriteField(key, value); err != nil {
+			return nil, err
+		}
+	}
+	for i, value := range []string{person, garment} {
+		mime, encoded := providerReferenceParts(value)
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="image[]"; filename="reference-%d.%s"`, i, strings.TrimPrefix(mime, "image/")))
+		h.Set("Content-Type", mime)
+		part, err := writer.CreatePart(h)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := io.Copy(part, base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded))); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/images/edits", &body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	return req, nil
+}
+
 func (o *OpenAIImages) Generate(ctx context.Context, personB64, garmentB64, prompt, size string) (string, error) {
 	if o.apiKey == "" {
 		return "", fmt.Errorf("模型 %s 未配置 API Key", o.name)
 	}
 
-	// 换装场景需要「人像 + 服装」两张参考图。
-	// 绝大多数 OpenAI 兼容中转站（含用户的中转站 cpa.paipiange.com）对 gpt-image-2 走
-	// 火山方舟式多图生图协议：prompt 必填 + image[] 传参考图，返回 b64_json。
-	// 这里统一用 prompt + image[]，对官方 OpenAI 协议则由后端中转站自行兼容。
-	reqBody := gptImageRequest{
-		Model:   o.model,
-		Prompt:  prompt,
-		Image: []string{
-			"data:image/png;base64," + ensureBase64(personB64),
-			"data:image/png;base64," + ensureBase64(garmentB64),
-		},
-		Size:    normalizeOpenAISize(size),
-		Quality: "high",
+	var req *http.Request
+	var err error
+	if o.baseURL == "https://api.openai.com/v1" {
+		req, err = o.editRequest(ctx, personB64, garmentB64, prompt, size)
+	} else {
+		// 自建多图网关使用 JSON 格式的参考图数组。
+		body, marshalErr := json.Marshal(gptImageRequest{
+			Model: o.model, Prompt: prompt, Size: normalizeOpenAISize(size), Quality: "high",
+			Image: []string{providerReferenceURL(personB64), providerReferenceURL(garmentB64)},
+		})
+		if marshalErr != nil {
+			return "", marshalErr
+		}
+		req, err = http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/images/generations", bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 	}
-
-	body, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("模型服务请求创建失败")
 	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", o.baseURL+"/images/generations", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+o.apiKey)
 
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("无法连接模型服务")
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("图像 API 错误 (status %d): %s", resp.StatusCode, truncate(string(respBody), 500))
+		return "", fmt.Errorf("图像 API 错误 (status %d)", resp.StatusCode)
 	}
 
 	var result gptImageResponse
@@ -131,7 +139,7 @@ func (o *OpenAIImages) Generate(ctx context.Context, personB64, garmentB64, prom
 		return "", err
 	}
 	if result.Error != nil {
-		return "", fmt.Errorf("图像 API 错误: %s", result.Error.Message)
+		return "", fmt.Errorf("图像 API 错误")
 	}
 	if len(result.Data) == 0 {
 		return "", fmt.Errorf("图像 API 未返回图片")
@@ -148,20 +156,43 @@ func (o *OpenAIImages) Generate(ctx context.Context, personB64, garmentB64, prom
 
 // downloadImage 下载 URL 图片并转 base64（部分服务商只返回 URL）
 func (o *OpenAIImages) downloadImage(ctx context.Context, url string) (string, error) {
+	if !sameProviderURL(o.baseURL, url) {
+		return "", fmt.Errorf("不允许跨站下载结果图片")
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("结果图片地址无效")
 	}
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("无法下载模型结果图片")
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(data), nil
+}
+
+// providerReferenceParts preserves the MIME of a validated reference. Older
+// code calling a provider with raw base64 continues to get the PNG default.
+func providerReferenceParts(s string) (mime, data string) {
+	data = ensureBase64(s)
+	header, _, _ := strings.Cut(s, ",")
+	switch header {
+	case "data:image/jpeg;base64":
+		return "image/jpeg", data
+	case "data:image/webp;base64":
+		return "image/webp", data
+	default:
+		return "image/png", data
+	}
+}
+
+func providerReferenceURL(s string) string {
+	mime, data := providerReferenceParts(s)
+	return "data:" + mime + ";base64," + data
 }
 
 // ensureBase64 兼容：如果传入的是 data URL，去掉前缀

@@ -1,131 +1,47 @@
-# 衣装集 COSTUME-DB-01 · AI 服装参考图集
+# 衣装集 · AI 换装增强版 v2.0
 
-一个深色主题的服装参考图集网站，收录 **1407 张** 人物不入镜的 AI 生成服装图像（2:3 比例），支持中英文双语浏览与检索。
+从 1,407 套写实服装和 1,320 套动漫服装里选款，搭配 1,499 张 AI 模特参考图，或上传自己的人像与服装。浏览、双语搜索和选图无需账号或模型密钥。
 
-> 🔗 **在线预览**：https://paipiange.github.io/nvzhuang/
+## 本地运行
 
-## 📸 预览
+使用 Node.js 20 或以上版本，在仓库根目录执行：
 
-| 中文模式 | 英文模式 | 关键词搜索 |
-|---|---|---|
-| ![中文模式](docs/screenshot-zh.png) | ![英文模式](docs/screenshot-en.png) | ![关键词搜索](docs/screenshot-search.png) |
-
-## ✨ 功能特性
-
-- **8 大分类**：春（215）/ 夏（254）/ 秋（244）/ 冬（253）/ 内衣（199）/ 派对（48）/ 泳装（54）/ 性感（140）
-- **中英文双语**：默认中文，右上角一键切换 English
-- **双向检索**：中文（白、蕾丝、连衣裙…）和英文（white、lace、dress…）关键词都能搜索
-- **关键词本地化**：中文模式自动将服装属性翻译为中文展示
-- **交互体验**：分类筛选、实时搜索、无限滚动加载、放大查看、键盘 ←/→ 切换、Esc 关闭、原尺寸 PNG 下载
-- **AI 试穿搭配台**：上传人像 + 选服装，在线预览、拖拽缩放、抠图合成，或一键 AI 换装（需自备后端）
-
-## 🤖 AI 换装（可选功能）
-
-「AI 换装」需要一个后端服务，把服装真实地「穿」到人像上。后端位于 `backend/`（GoFrame v2），支持**多模型可插拔**：
-
-| 模型别名 | 模型 | 协议 | 说明 |
-|---|---|---|---|
-| `gpt-image` | **GPT Image 2**（`gpt-image-2`） | OpenAI Images | 默认模型，官方当前主推 |
-| `doubao` | 豆包 Seedream（火山方舟） | 火山方舟 | 国内可用，无需科学上网 |
-| `gemini` | **Nano Banana 2**（`gemini-3.1-flash-image`） | Google generateContent | Google 图像模型 |
-| `qwen` / `zhipu` / `siliconflow` … | 通义万相 / 智谱 CogView / 硅基流动 | OpenAI Images 兼容 | 按需在配置中开启 |
-
-> 三个关键点都可配置：**API Key、Base URL、模型名**。加一个国内模型只需在配置里新增一段，无需改代码。
-
-### 配置模型
-
-编辑 `backend/manifest/config/config.yaml`（模板见 `config.example.yaml`）：
-
-```yaml
-llm:
-  models:
-    gpt-image:                     # 前端请求用的别名
-      provider: openai             # 协议：openai / doubao / gemini
-      apiKey: ""                   # 直接填 Key，或留空用环境变量
-      envKey: "OPENAI_API_KEY"     # 环境变量名（优先级高于 apiKey）
-      baseURL: "https://api.openai.com/v1"   # Base URL 可改（支持中转/代理）
-      model: "gpt-image-2"         # 真实模型名
-
-    doubao:                        # 豆包（国内可用）
-      provider: doubao
-      envKey: "ARK_API_KEY"
-      baseURL: "https://ark.cn-beijing.volces.com/api/v3"
-      model: "doubao-seedream-3-0-t2i-250415"
-
-    gemini:
-      provider: gemini
-      envKey: "GEMINI_API_KEY"
-      baseURL: "https://generativelanguage.googleapis.com/v1beta"
-      model: "gemini-3.1-flash-image"
+```sh
+node scripts/serve.mjs
 ```
 
-**接入任意 OpenAI 兼容的国内生图模型**（通义万相、智谱、硅基流动等），加一段即可：
+打开 [本机图库](http://127.0.0.1:5173/)。点击服装卡片上的试穿按钮，选择模特或上传人像。也可上传一张全套服装图，或依次上传上装和下装。可选自然站立、挥手、比心、剪刀手、坐姿、侧身回望六种姿势。
 
-```yaml
-    qwen:                          # 通义万相示例
-      provider: openai
-      envKey: "DASHSCOPE_API_KEY"
-      baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1"
-      model: "wanx2.1-t2i-turbo"
-```
+网页只读取图库静态文件。请勿直接把含有 `.env` 和 `.git` 的仓库根目录作为网站目录。
 
-### 启动后端 & 对接前端
+## 启用 AI 换装
 
-```bash
+1. 将 [backend/.env.example](backend/.env.example) 复制为 `backend/.env`。运行 `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` 在本机生成随机令牌，填入 `TRYON_API_KEYS`。
+2. 任选一种模型：在该文件中设置 `GEMINI_API_KEY`、`OPENAI_API_KEY` 或 `ARK_API_KEY`；也可以在后端所在机器启动 ComfyUI，无需云端密钥。
+3. 在另一个终端进入 `backend`，执行 `go run .`（Go 1.23+）。使用云端模型时，也可在仓库根目录执行 `docker compose up -d --build` 启动后端。
+4. 进入网页的「管理配置」，填写同一个后端访问令牌。本地默认连接 `http://127.0.0.1:8000`。如果使用个人模型配置，先选协议，再填自己的模型密钥和模型名。每次云端生成前需确认可能产生的费用。
+
+配置保存在当前浏览器的 localStorage，生成结果保存在 IndexedDB。清除站点数据会删除这些记录。个人密钥只随本次请求交给换装后端，再由后端调用相应模型。云端模式会向所选服务商发送图片；ComfyUI 模式由本机工作流处理图片。共用设备使用后请清除本地配置和记录。
+
+[部署与安全配置](backend/DEPLOY.md) · [API 与本地工作流](backend/README.MD)
+
+## 图库和分享链接
+
+| 数据 | 内容 | 本地资源 |
+| --- | --- | --- |
+| `data.js` | 写实服装 | `assets/thumbs`、`assets/img` |
+| `data-anime.js` | [动漫服装](https://ai-costume-anime-gallery.pages.dev/) | `assets/anime` |
+| `data-portrait.js` | [AI 模特脸部与造型](https://ai-portrait-gallery.pages.dev/) | `assets/portrait` |
+
+`?lang=en&q=white` 切换为英文并搜索，`?db=anime` 和 `?db=portrait` 切换图库，`#fitting` 直接打开试穿台。原尺寸图片缺失时可下载本地 WebP。生成图按真实格式下载。
+
+## 验证
+
+```sh
+node --test tests/frontend_tryon_test.mjs tests/portrait_integration_test.mjs
 cd backend
-export OPENAI_API_KEY="sk-..."      # 按需注入对应 Key
-go run main.go                      # 服务监听 :8000
-```
-
-前端通过以下方式之一指向后端（优先级从高到低）：
-
-1. URL 参数：`https://你的前端/?tryon=http://localhost:8000`
-2. 全局变量：`window.AI_API_URL = "http://localhost:8000"`
-
-> 完整的 Docker 部署、Nginx 反代、安全加固说明见 [`backend/DEPLOY.md`](backend/DEPLOY.md)。
-
-## 🚀 快速开始
-
-本项目是纯静态站点，无需构建。任选一种方式运行：
-
-```bash
-# 方式一：Python 内置服务器
-python3 -m http.server 8000
-
-# 方式二：Node 简单服务器
-npx serve .
-
-# 方式三：直接双击 index.html（部分浏览器可能有跨域限制，推荐前两种）
-```
-
-然后访问 `http://localhost:8000`。
-
-## 📁 目录结构
-
-```
-nvzhuang/
-├── index.html          # 页面结构 + 样式 + 交互逻辑（含双语字典、AI 试穿搭配台）
-├── data.js             # 1407 条服装数据（id / 分类 / 关键词 / 图片路径）
-├── assets/
-│   ├── thumbs/         # 缩略图（webp，网格卡片用）
-│   └── img/            # 展示图（webp，弹窗放大用）
-├── backend/            # AI 换装后端（GoFrame v2，可选）
-│   ├── manifest/config/config.yaml        # 模型配置（Key / BaseURL / 模型名）
-│   ├── internal/logic/tryon/              # 模型适配器（openai / doubao / gemini）
-│   └── DEPLOY.md                          # 部署指南
-└── .gitignore
-```
-
-> 注：原尺寸 PNG（约 1GB+）未纳入仓库，「下载原尺寸」按钮指向原站资源。
-
-## 🔗 URL 参数
-
-支持通过 URL 参数直接分享特定状态：
-
-```
-?lang=en          # 初始语言（zh 为中文，en 为英文，默认 zh）
-?q=lace           # 初始搜索词
-?lang=en&q=white  # 组合使用
+go test ./...
+go vet ./...
 ```
 
 ## 📄 使用许可

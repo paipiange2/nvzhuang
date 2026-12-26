@@ -3,7 +3,12 @@ package tryon
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gogf/gf/v2/frame/g"
 )
@@ -24,19 +29,66 @@ type ModelConfig struct {
 	BaseURL  string // 接口地址（可配置，支持第三方/国内服务商）
 	Model    string // 服务商侧真实模型名
 	EnvKey   string // 覆盖用的环境变量名
+	// ComfyUI 固定工作流配置。路径和节点映射只允许来自服务端配置，避免公网后端访问用户指定的内网地址。
+	WorkflowPath   string
+	PersonNode     string
+	GarmentNode    string
+	PromptNode     string
+	SeedNode       string
+	Seed           int64
+	OutputNode     string
+	PollInterval   time.Duration
+	RequestTimeout time.Duration
+	// ClientProvided 表示配置来自浏览器；启用后 HTTP 客户端会阻止内网/保留地址，降低 SSRF 风险。
+	ClientProvided bool
 }
 
 // loadModelConfig 从配置文件加载指定模型的配置，并允许环境变量覆盖
 func loadModelConfig(ctx context.Context, alias string) (*ModelConfig, error) {
+	cfg := loadModelConfigCandidate(ctx, alias)
+	if cfg == nil {
+		return nil, fmt.Errorf("模型 %s 未配置（当前请求可能来自不支持个人模型配置的旧前端或旧后端）", alias)
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	if provider != "comfyui" && cfg.APIKey == "" {
+		return nil, fmt.Errorf("模型 %s 未配置 API Key（请在 config.yaml 的 llm.models.%s.apiKey 或环境变量中配置）", alias, alias)
+	}
+	if cfg.Model == "" {
+		return nil, fmt.Errorf("模型 %s 未配置 model 名（llm.models.%s.model）", alias, alias)
+	}
+	if err := validateProviderHealthConfig(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// loadModelConfigCandidate reads configuration without requiring credentials. It is used by
+// the no-generation provider preflight so missing keys can be reported without exposing them.
+var validAlias = regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,79}$`)
+
+func loadModelConfigCandidate(ctx context.Context, alias string) *ModelConfig {
+	if !validAlias.MatchString(alias) {
+		return nil
+	}
 	// 按列表读取：llm.models.[alias]
 	prefix := "llm.models." + alias
 	cfg := &ModelConfig{
-		Name:     alias,
-		Provider: g.Cfg().MustGet(ctx, prefix+".provider", "openai").String(),
-		APIKey:   g.Cfg().MustGet(ctx, prefix+".apiKey", "").String(),
-		BaseURL:  g.Cfg().MustGet(ctx, prefix+".baseURL", "").String(),
-		Model:    g.Cfg().MustGet(ctx, prefix+".model", "").String(),
-		EnvKey:   g.Cfg().MustGet(ctx, prefix+".envKey", "").String(),
+		Name:           alias,
+		Provider:       g.Cfg().MustGet(ctx, prefix+".provider", "openai").String(),
+		APIKey:         g.Cfg().MustGet(ctx, prefix+".apiKey", "").String(),
+		BaseURL:        g.Cfg().MustGet(ctx, prefix+".baseURL", "").String(),
+		Model:          g.Cfg().MustGet(ctx, prefix+".model", "").String(),
+		EnvKey:         g.Cfg().MustGet(ctx, prefix+".envKey", "").String(),
+		WorkflowPath:   g.Cfg().MustGet(ctx, prefix+".workflowPath", "").String(),
+		PersonNode:     g.Cfg().MustGet(ctx, prefix+".personNode", "").String(),
+		GarmentNode:    g.Cfg().MustGet(ctx, prefix+".garmentNode", "").String(),
+		PromptNode:     g.Cfg().MustGet(ctx, prefix+".promptNode", "").String(),
+		SeedNode:       g.Cfg().MustGet(ctx, prefix+".seedNode", "").String(),
+		Seed:           g.Cfg().MustGet(ctx, prefix+".seed", 246813579).Int64(),
+		OutputNode:     g.Cfg().MustGet(ctx, prefix+".outputNode", "").String(),
+		PollInterval:   time.Duration(g.Cfg().MustGet(ctx, prefix+".pollIntervalMs", 1000).Int()) * time.Millisecond,
+		RequestTimeout: time.Duration(g.Cfg().MustGet(ctx, prefix+".timeoutSeconds", 900).Int()) * time.Second,
 	}
 
 	// 环境变量覆盖（优先级最高）
@@ -50,14 +102,7 @@ func loadModelConfig(ctx context.Context, alias string) (*ModelConfig, error) {
 	if cfg.Model == "" && cfg.BaseURL == "" && cfg.APIKey == "" {
 		cfg = loadLegacyConfig(ctx, alias)
 	}
-
-	if cfg.APIKey == "" {
-		return nil, fmt.Errorf("模型 %s 未配置 API Key（请在 config.yaml 的 llm.models.%s.apiKey 或环境变量中配置）", alias, alias)
-	}
-	if cfg.Model == "" {
-		return nil, fmt.Errorf("模型 %s 未配置 model 名（llm.models.%s.model）", alias, alias)
-	}
-	return cfg, nil
+	return cfg
 }
 
 // loadLegacyConfig 兼容旧的 llm.openai / llm.gemini 配置写法
@@ -85,10 +130,87 @@ func loadLegacyConfig(ctx context.Context, alias string) *ModelConfig {
 
 // NewGenerator 根据模型别名创建适配器
 func NewGenerator(ctx context.Context, alias string) (ImageGenerator, error) {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(alias)), "comfyui") {
+		cfg, err := resolveComfyUIConfig(ctx, alias)
+		if err != nil {
+			return nil, err
+		}
+		return newGeneratorFromConfig(cfg)
+	}
 	cfg, err := loadModelConfig(ctx, alias)
 	if err != nil {
 		return nil, err
 	}
+	return newGeneratorFromConfig(cfg)
+}
+
+// NewGeneratorFromClientConfig 创建仅用于当前请求的模型适配器。
+// 配置来自浏览器，必须完整校验；函数不会把配置写入任何全局状态或持久化存储。
+func NewGeneratorFromClientConfig(cfg *ModelConfig) (ImageGenerator, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("个人模型配置不能为空")
+	}
+
+	clean := &ModelConfig{
+		Name:           "browser-custom",
+		Provider:       strings.ToLower(strings.TrimSpace(cfg.Provider)),
+		APIKey:         strings.TrimSpace(cfg.APIKey),
+		BaseURL:        strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		Model:          strings.TrimSpace(cfg.Model),
+		ClientProvided: true,
+	}
+	if err := validateClientModelConfig(clean); err != nil {
+		return nil, err
+	}
+	return newGeneratorFromConfig(clean)
+}
+
+func newModelHTTPClient(restrictPrivateNetwork bool) *http.Client {
+	client := &http.Client{Timeout: 180 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	if !restrictPrivateNetwork {
+		return client
+	}
+
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// 用户可控 URL 不走系统代理，避免代理代为访问内网地址而绕过下面的目标 IP 校验。
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("模型服务地址无效")
+		}
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("模型服务域名解析失败")
+		}
+		foundPublic := false
+		for _, ip := range ips {
+			if isForbiddenClientIP(ip) {
+				continue
+			}
+			foundPublic = true
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+		}
+		if !foundPublic {
+			return nil, fmt.Errorf("模型服务地址不允许访问")
+		}
+		return nil, fmt.Errorf("无法连接模型服务")
+	}
+	client.Transport = transport
+	return client
+}
+
+func isForbiddenClientIP(ip net.IP) bool {
+	return !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+}
+
+func newGeneratorFromConfig(cfg *ModelConfig) (ImageGenerator, error) {
 
 	switch strings.ToLower(cfg.Provider) {
 	case "doubao", "ark", "volc", "volcengine", "huoshan":
@@ -99,9 +221,46 @@ func NewGenerator(ctx context.Context, alias string) (ImageGenerator, error) {
 		return NewOpenAIImages(cfg), nil
 	case "gemini", "google":
 		return NewGemini(cfg), nil
+	case "comfyui":
+		return NewComfyUI(cfg), nil
 	default:
-		return nil, fmt.Errorf("unsupported provider: %s (supported: openai, doubao, gemini)", cfg.Provider)
+		return nil, fmt.Errorf("unsupported provider: %s (supported: openai, doubao, gemini, comfyui)", cfg.Provider)
 	}
+}
+
+func validateClientModelConfig(cfg *ModelConfig) error {
+	if cfg.Provider != "openai" && cfg.Provider != "doubao" && cfg.Provider != "gemini" {
+		return fmt.Errorf("不支持的协议类型")
+	}
+	if cfg.APIKey == "" || len(cfg.APIKey) > 4096 {
+		return fmt.Errorf("API Key 不能为空或过长")
+	}
+	if cfg.Model == "" || len(cfg.Model) > 200 || strings.ContainsAny(cfg.Model, "\r\n\t ?#%\\") {
+		return fmt.Errorf("模型名不能为空或格式不正确")
+	}
+	if cfg.BaseURL == "" || len(cfg.BaseURL) > 2048 {
+		return fmt.Errorf("Base URL 不能为空或过长")
+	}
+
+	// 浏览器只能选择服务端内置的官方地址。自建网关由部署者在服务端配置。
+	endpoints := map[string]string{
+		"openai": "https://api.openai.com/v1",
+		"gemini": "https://generativelanguage.googleapis.com/v1beta",
+		"doubao": "https://ark.cn-beijing.volces.com/api/v3",
+	}
+	if cfg.BaseURL != endpoints[cfg.Provider] {
+		return fmt.Errorf("个人配置只允许对应模型的官方 HTTPS 地址")
+	}
+	return nil
+}
+
+func sameProviderURL(base, result string) bool {
+	provider, err := url.Parse(base)
+	if err != nil {
+		return false
+	}
+	target, err := url.Parse(result)
+	return err == nil && target.Scheme == "https" && target.Host != "" && target.User == nil && target.Host == provider.Host
 }
 
 // getKey 优先取环境变量，其次取配置文件

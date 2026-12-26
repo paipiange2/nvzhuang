@@ -1,0 +1,16 @@
+services:
+  tryon:
+    build:
+      context: ./backend
+      dockerfile: manifest/docker/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      NVZHUANG_SERVER_ADDRESS: ":8000"
+    read_only: true
+    tmpfs:
+      - /tmp

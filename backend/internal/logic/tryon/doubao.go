@@ -8,13 +8,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // Doubao 火山方舟（豆包 Seedream）图像生成适配器。
 // 注意：豆包虽复用 /images/generations 路径，但请求体是火山自定义格式：
 //   - prompt + image[]（多图生图，做换装用）
-//   - 返回 data[].url（不是 b64_json）
+//   - 优先使用 b64_json，避免跨域下载
 type Doubao struct {
 	apiKey  string
 	baseURL string
@@ -29,7 +28,7 @@ func NewDoubao(cfg *ModelConfig) *Doubao {
 		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
 		model:   cfg.Model,
 		name:    cfg.Name,
-		client:  &http.Client{Timeout: 180 * time.Second},
+		client:  newModelHTTPClient(cfg.ClientProvided),
 	}
 }
 
@@ -42,12 +41,12 @@ func (d *Doubao) Name() string {
 
 // doubaoRequest 豆包图片生成请求体（多图生图）
 type doubaoRequest struct {
-	Model        string   `json:"model"`
-	Prompt       string   `json:"prompt"`
-	Image        []string `json:"image,omitempty"`        // 参考图 URL（多图生图）
-	Size         string   `json:"size,omitempty"`         // 如 "2048x2048" / "1024x1536"
-	ResponseFormat string `json:"response_format,omitempty"` // url / b64_json
-	Watermark    bool     `json:"watermark,omitempty"`
+	Model          string   `json:"model"`
+	Prompt         string   `json:"prompt"`
+	Image          []string `json:"image,omitempty"`           // 参考图 URL（多图生图）
+	Size           string   `json:"size,omitempty"`            // 如 "2048x2048" / "1024x1536"
+	ResponseFormat string   `json:"response_format,omitempty"` // url / b64_json
+	Watermark      bool     `json:"watermark,omitempty"`
 }
 
 // doubaoResponse 豆包图片生成响应
@@ -74,13 +73,16 @@ func (d *Doubao) Generate(ctx context.Context, personB64, garmentB64, prompt, si
 		Model:  d.model,
 		Prompt: prompt,
 		Image: []string{
-			"data:image/png;base64," + ensureBase64(personB64),
-			"data:image/png;base64," + ensureBase64(garmentB64),
+			providerReferenceURL(personB64),
+			providerReferenceURL(garmentB64),
 		},
 		Size:           normalizeDoubaoSize(size),
-		ResponseFormat: "url",
+		ResponseFormat: "b64_json",
 	}
 
+	if personB64 == "" && garmentB64 == "" {
+		reqBody.Image = nil
+	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", err
@@ -88,20 +90,20 @@ func (d *Doubao) Generate(ctx context.Context, personB64, garmentB64, prompt, si
 
 	req, err := http.NewRequestWithContext(ctx, "POST", d.baseURL+"/images/generations", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("模型服务请求创建失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+d.apiKey)
 
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("无法连接模型服务")
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("豆包 API 错误 (status %d): %s", resp.StatusCode, truncate(string(respBody), 500))
+		return "", fmt.Errorf("豆包 API 错误 (status %d)", resp.StatusCode)
 	}
 
 	var result doubaoResponse
@@ -109,7 +111,7 @@ func (d *Doubao) Generate(ctx context.Context, personB64, garmentB64, prompt, si
 		return "", err
 	}
 	if result.Error != nil {
-		return "", fmt.Errorf("豆包 API 错误: %s", result.Error.Message)
+		return "", fmt.Errorf("豆包 API 错误")
 	}
 	if len(result.Data) == 0 {
 		return "", fmt.Errorf("豆包 API 未返回图片")
@@ -127,16 +129,19 @@ func (d *Doubao) Generate(ctx context.Context, personB64, garmentB64, prompt, si
 
 // downloadImage 下载 URL 图片并转 base64
 func (d *Doubao) downloadImage(ctx context.Context, url string) (string, error) {
+	if !sameProviderURL(d.baseURL, url) {
+		return "", fmt.Errorf("不允许跨站下载结果图片")
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("结果图片地址无效")
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("无法下载模型结果图片")
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return "", err
 	}
